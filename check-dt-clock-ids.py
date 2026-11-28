@@ -656,7 +656,7 @@ def commit_message(header_relative: str, records: list[dict]) -> tuple[str, str]
     names = "\n".join(f"- {record['name']}" for record in records)
     body = (
         "Remove obsolete clock-count macros that are no longer referenced\n"
-        "by in-tree sources. Clock ID definitions are left untouched.\n\n"
+        "by in-tree sources.\n\n"
         "Removed definitions:\n"
         f"{names}"
     )
