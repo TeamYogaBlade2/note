@@ -6,10 +6,10 @@ translation unit, follow local quoted includes, find its dt-bindings/clock
 includes, and check only those binding headers against that driver's source
 and local header dependencies.
 
-Opt-in --delete removes only *_NR / *_NR_CLK definitions with no references
-in the associated driver sources and no references anywhere in the Git
-worktree, index, or non-ignored untracked files. Clock ID definitions are
-never deletion candidates: unused IDs must be reviewed for dummy gate slots.
+Opt-in --delete removes only count macros ending in *_NR / *_NR_CLK when
+neither the associated driver translation units nor any in-tree consumer of
+that exact binding header refers to them. Clock ID definitions are never
+deletion candidates: unused IDs must be reviewed for dummy gate slots.
 
 Only the Python standard library is required.
 """
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import subprocess
 import sys
@@ -26,12 +27,10 @@ from pathlib import Path
 from typing import Iterable
 
 SOURCE_SUFFIXES = {".c", ".h"}
-DEFINE_RE = re.compile(r"^\s*#\s*define\s+(CLK_[A-Za-z0-9_]+)(?:\s+(.+?))?\s*$")
+DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+?))?\s*$")
 DEFINE_NAME_RE = re.compile(r"^(\s*#\s*define\s+)[A-Za-z_][A-Za-z0-9_]*")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]')
 SYMBOL_RE_TEMPLATE = r"(?<![A-Za-z0-9_])(?:{names})(?![A-Za-z0-9_])"
-NR_SUFFIXES = ("_NR_CLK", "_NR")
-
 # Strip comments and string/character literals before matching C identifiers.
 NON_CODE_RE = re.compile(
     r"/\*[\s\S]*?\*/|//[^\r\n]*|\"(?:\\.|[^\"\\])*\"|"
@@ -74,7 +73,13 @@ def logical_lines(text: str) -> Iterable[tuple[int, str]]:
 
 
 def is_nr_name(name: str) -> bool:
-    return name.endswith(NR_SUFFIXES)
+    if name.endswith("_NR_CLK"):
+        return True
+
+    # Some clock IDs contain "_NR_" as part of their block name and may
+    # themselves end in "_NR" (e.g. CLK_IMG1_DIP_NR_DIP_NR).  Those are IDs,
+    # not count macros.  A bare *_NR count has no earlier _NR_ component.
+    return name.endswith("_NR") and "_NR_" not in name
 
 
 def read_text(path: Path) -> str | None:
@@ -205,9 +210,12 @@ def read_defines(header: Path) -> list[Define]:
         if not match:
             continue
         name, value = match.groups()
+        is_nr = is_nr_name(name)
+        if not is_nr and not name.startswith("CLK_"):
+            continue
         if value is None:
             continue
-        defines.append(Define(name, value.strip(), header, line_no, is_nr_name(name)))
+        defines.append(Define(name, value.strip(), header, line_no, is_nr))
     return defines
 
 
@@ -317,47 +325,195 @@ def require_git_root(root: Path) -> None:
         )
 
 
-def find_tree_references(
-    root: Path, candidates: list[dict]
-) -> tuple[dict[str, list[dict]], dict[str, set[str]], dict[str, list[dict]]]:
-    """Find external references and dependencies between candidate macros.
+def path_contents(root: Path, relative: str,
+                  cache: dict[str, list[str]]) -> list[str]:
+    """Return distinct worktree and index versions of a repository file."""
+    if relative in cache:
+        return cache[relative]
 
-    References inside definitions that are themselves candidates are tracked as
-    macro dependencies, not external uses. The caller can then retain the
-    dependency closure of externally referenced macros and safely delete the
-    remaining candidates together.
+    variants: list[str] = []
+    path = root / relative
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        content = None
+    if content is not None and "\0" not in content:
+        variants.append(content)
+
+    indexed = git(root, "show", f":{relative}", check=False)
+    if indexed.returncode == 0 and "\0" not in indexed.stdout:
+        if indexed.stdout not in variants:
+            variants.append(indexed.stdout)
+
+    cache[relative] = variants
+    return variants
+
+
+def resolve_binding_include(source: str, target: str) -> str | None:
+    """Resolve a dt-bindings/clock include to a repository-relative path."""
+    marker = "dt-bindings/clock/"
+    if marker in target:
+        suffix = target[target.index(marker):]
+        resolved = posixpath.normpath(posixpath.join("include", suffix))
+    elif source.startswith("include/dt-bindings/clock/"):
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
+    else:
+        return None
+
+    prefix = "include/dt-bindings/clock/"
+    if not resolved.startswith(prefix) or not resolved.endswith(".h"):
+        return None
+    if ".." in Path(resolved).parts:
+        return None
+    return resolved
+
+
+def grep_paths(root: Path, terms: list[str], cached: bool) -> set[str]:
+    """Find tracked files containing any term, returning NUL-safe paths."""
+    if not terms:
+        return set()
+    command = ["grep", "--full-name", "-l", "-z", "-F", "-I", "--no-color"]
+    if cached:
+        command.append("--cached")
+    for term in terms:
+        command.extend(("-e", term))
+    command.extend(("--", "."))
+    result = git(root, *command, check=False)
+    if result.returncode not in (0, 1):
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"git grep for include consumers failed: {detail}")
+    return {path for path in result.stdout.split("\0") if path}
+
+
+def find_header_consumers(
+    root: Path, headers: set[str], untracked_paths: list[str],
+    content_cache: dict[str, list[str]],
+) -> dict[str, set[str]]:
+    """Find files that include each binding, including transitive binding headers.
+
+    This is intentionally header-scoped.  A token such as CLK_TOP_NR_CLK is
+    reused by many SoCs, so a use in a different SoC's translation unit must
+    not keep an unrelated definition alive.
     """
-    definitions: dict[str, set[tuple[str, int]]] = {}
-    candidate_definition_lines: dict[tuple[str, int], str] = {}
-    definition_locations: dict[str, list[dict]] = {}
+    consumers = {header: {header} for header in headers}
+    pending: dict[str, set[str]] = {header: {header} for header in headers}
+    searched: dict[str, set[str]] = {}
+    untracked_content: dict[str, str] = {}
+
+    for relative in untracked_paths:
+        variants = path_contents(root, relative, content_cache)
+        if variants:
+            untracked_content[relative] = variants[0]
+
+    while pending:
+        batch: dict[str, set[str]] = {}
+        for target, origins in pending.items():
+            new_origins = origins - searched.get(target, set())
+            if new_origins:
+                batch[target] = new_origins
+                searched.setdefault(target, set()).update(new_origins)
+        pending = {}
+        if not batch:
+            break
+
+        basenames = sorted({Path(target).name for target in batch})
+        found_paths: set[str] = set()
+        for offset in range(0, len(basenames), 64):
+            chunk = basenames[offset:offset + 64]
+            for cached in (False, True):
+                found_paths.update(grep_paths(root, chunk, cached))
+
+        for relative, content in untracked_content.items():
+            if any(name in content for name in basenames):
+                found_paths.add(relative)
+
+        for relative in sorted(found_paths):
+            variants = path_contents(root, relative, content_cache)
+            if not variants:
+                continue
+            for content in variants:
+                for include in include_targets(content):
+                    resolved = resolve_binding_include(relative, include)
+                    if resolved not in batch:
+                        continue
+                    origins = batch[resolved]
+                    for origin in origins:
+                        consumers[origin].add(relative)
+
+                    # A binding header may include another binding header.
+                    # Follow that edge so consumers of the including header
+                    # are also consumers of the inherited binding.
+                    if relative.startswith("include/dt-bindings/clock/"):
+                        pending.setdefault(relative, set()).update(origins)
+
+    return consumers
+
+
+def definition_line_map(
+    root: Path, candidates: list[dict], content_cache: dict[str, list[str]],
+) -> tuple[dict[tuple[str, int], tuple[str, str]],
+           dict[tuple[str, str], list[dict]]]:
+    """Map candidate definition lines in both worktree and index snapshots."""
+    line_map: dict[tuple[str, int], tuple[str, str]] = {}
+    locations: dict[tuple[str, str], list[dict]] = {}
     for item in candidates:
         relative = item["path"]
-        definitions.setdefault(item["name"], set()).add((relative, item["line"]))
-        header = root / relative
-        with header.open("r", encoding="utf-8", newline="") as stream:
-            lines = stream.read().splitlines(keepends=True)
-        start = item["line"] - 1
-        end = definition_end(lines, start, item["name"])
-        definition_locations.setdefault(item["name"], []).append(
-            {"path": relative, "line": item["line"]}
-        )
-        for line_no in range(start + 1, end + 1):
-            candidate_definition_lines[(relative, line_no)] = item["name"]
+        name = item["name"]
+        key = (relative, name)
+        locations.setdefault(key, []).append({"path": relative, "line": item["line"]})
+        for content in path_contents(root, relative, content_cache):
+            lines = content.splitlines(keepends=True)
+            for index, line in enumerate(lines):
+                match = DEFINE_RE.match(strip_non_code(line))
+                if not match or match.group(1) != name:
+                    continue
+                end = definition_end(lines, index, name)
+                for line_no in range(index + 1, end + 1):
+                    line_map[(relative, line_no)] = key
+    return line_map, locations
 
-    names = sorted(definitions)
-    references: dict[str, list[dict]] = {name: [] for name in names}
-    dependencies: dict[str, set[str]] = {name: set() for name in names}
+
+def find_tree_references(
+    root: Path, candidates: list[dict]
+) -> tuple[dict[tuple[str, str], list[dict]],
+           dict[tuple[str, str], set[tuple[str, str]]],
+           dict[tuple[str, str], list[dict]]]:
+    """Find references scoped to each binding header, plus macro dependencies."""
+    content_cache: dict[str, list[str]] = {}
+    untracked = [path for path in git(
+        root, "ls-files", "--others", "--exclude-standard", "-z"
+    ).stdout.split("\0") if path]
+
+    headers = {item["path"] for item in candidates}
+    consumers = find_header_consumers(root, headers, untracked, content_cache)
+    candidate_lines, definition_locations = definition_line_map(
+        root, candidates, content_cache
+    )
+
+    keys_by_name: dict[str, list[tuple[str, str]]] = {}
+    for item in candidates:
+        key = (item["path"], item["name"])
+        keys_by_name.setdefault(item["name"], []).append(key)
+
+    references: dict[tuple[str, str], list[dict]] = {key: [] for keys in keys_by_name.values() for key in keys}
+    dependencies: dict[tuple[str, str], set[tuple[str, str]]] = {key: set() for keys in keys_by_name.values() for key in keys}
 
     def record_match(path: str, line_no: int, content: str, name: str) -> None:
-        parent = candidate_definition_lines.get((path, line_no))
-        if parent is not None:
-            if parent != name and name in dependencies:
-                dependencies[parent].add(name)
-            return
-        record = {"path": path, "line": line_no, "text": content.strip()}
-        if record not in references[name]:
-            references[name].append(record)
+        parent = candidate_lines.get((path, line_no))
+        for key in keys_by_name.get(name, ()):
+            # Only consider a textual use if this file actually includes the
+            # binding header (directly or through another clock binding).
+            if path not in consumers.get(key[0], set()):
+                continue
+            if parent is not None:
+                if parent != key:
+                    dependencies[parent].add(key)
+                continue
+            record = {"path": path, "line": line_no, "text": content.strip()}
+            if record not in references[key]:
+                references[key].append(record)
 
+    names = sorted(keys_by_name)
     # Keep argv bounded for trees with unusually large binding headers.
     for offset in range(0, len(names), 64):
         chunk = names[offset:offset + 64]
@@ -387,39 +543,31 @@ def find_tree_references(
                     if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", content):
                         record_match(path, line_no, content, name)
 
-    # `git grep` deliberately ignores untracked files. Check untracked,
-    # non-ignored text files too, since a new DTS or source file may already
-    # consume a binding before it is added to the index.
-    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    symbol_re = re.compile(
+    # `git grep` deliberately ignores untracked files. Include them in the
+    # same header-scoped check.
+    all_names_re = re.compile(
         SYMBOL_RE_TEMPLATE.format(names="|".join(re.escape(name) for name in names))
     ) if names else None
-    for relative in filter(None, untracked.stdout.split("\0")):
-        path = root / relative
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "\0" in content:
-            continue
-        for line_no, line in enumerate(content.splitlines(), 1):
-            if symbol_re is None:
+    for relative in untracked:
+        variants = path_contents(root, relative, content_cache)
+        for variant in variants:
+            if all_names_re is None:
                 break
-            for match in symbol_re.finditer(line):
-                name = match.group(0)
-                record_match(relative, line_no, line, name)
+            for line_no, line in enumerate(variant.splitlines(), 1):
+                for match in all_names_re.finditer(line):
+                    record_match(relative, line_no, line, match.group(0))
 
     return references, dependencies, definition_locations
 
 
 def deletable_nr_macros(
     candidates: list[dict],
-    references: dict[str, list[dict]],
-    dependencies: dict[str, set[str]],
-    definition_locations: dict[str, list[dict]],
+    references: dict[tuple[str, str], list[dict]],
+    dependencies: dict[tuple[str, str], set[tuple[str, str]]],
+    definition_locations: dict[tuple[str, str], list[dict]],
 ) -> tuple[list[dict], list[dict]]:
-    """Keep all macro dependencies of externally referenced NR macros."""
-    retained = {name for name, matches in references.items() if matches}
+    """Keep dependencies of referenced macros, keyed by header and macro name."""
+    retained = {key for key, matches in references.items() if matches}
     changed = True
     while changed:
         changed = False
@@ -432,21 +580,20 @@ def deletable_nr_macros(
     eligible: list[dict] = []
     blocked: list[dict] = []
     for item in candidates:
-        name = item["name"]
-        if name in retained:
-            reasons = list(references.get(name, ()))
+        key = (item["path"], item["name"])
+        if key in retained:
+            reasons = list(references.get(key, ()))
             for parent, deps in dependencies.items():
-                if parent in retained and name in deps:
+                if parent in retained and key in deps:
                     for location in definition_locations.get(parent, ()):
                         reasons.append({
                             **location,
-                            "text": "required by retained NR macro " + parent,
+                            "text": "required by retained NR macro " + parent[1],
                         })
             blocked.append({**item, "tree_references": reasons})
         else:
             eligible.append(item)
     return eligible, blocked
-
 
 def definition_end(lines: list[str], start: int, expected_name: str) -> int:
     """Return the exclusive end of a #define, including continued lines."""
@@ -742,9 +889,9 @@ def main() -> int:
             except (OSError, RuntimeError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
-            deleted_names = {item["name"] for item in eligible}
+            deleted_definitions = {(item["path"], item["name"]) for item in eligible}
             remaining_nr_macros = [item for item in report["nr_macros"]
-                                   if item["name"] not in deleted_names]
+                                   if (item["path"], item["name"]) not in deleted_definitions]
 
             if args.commit:
                 if committed:
